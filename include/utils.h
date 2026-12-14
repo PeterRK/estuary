@@ -162,7 +162,10 @@ public:
 #ifdef DISABLE_SOFT_DIVIDE
 		return m / m_val;
 #else
-		return (m_fac * (DoubleWord)m + m_tip) >> (BITWIDTH + m_sft);
+		// Apply the correction before extracting the high half to preserve the carry.
+		const DoubleWord corrected = static_cast<DoubleWord>(m_fac) * m + m_tip;
+		const Word high = static_cast<Word>(corrected >> BITWIDTH);
+		return high >> m_sft;
 #endif
 	}
 
