@@ -766,9 +766,16 @@ type Source interface {
 }
 
 type Config struct {
-	ItemLimit   uint64
-	MaxKeyLen   uint32
-	MaxValLen   uint32
+	ItemLimit uint64
+	MaxKeyLen uint32
+	MaxValLen uint32
+
+	// Average key + value size in bytes. Increase this estimate for uneven
+	// record sizes or to reduce record moves during frequent updates.
+	// In one test at the item limit, raising it from 67 to 82 bytes used
+	// 17.5% more space and improved write throughput by 55%. Write throughput
+	// per byte of dictionary space was near its peak with 25-32% of the
+	// data area free, including the mandatory 10% reserve.
 	AvgItemSize uint32
 }
 

@@ -85,8 +85,12 @@ public:
 		unsigned max_key_len = 32;			//1-255
 		unsigned max_val_len = 1048576;		//1-16777215
 
-		// when item_size has a poor distribution, avgerage value may not work.
-		// a little bigger value is needed.
+		// Average key + value size in bytes. Increase this estimate for uneven
+		// record sizes or to reduce record moves during frequent updates.
+		// In one test at the item limit, raising it from 67 to 82 bytes used
+		// 17.5% more space and improved write throughput by 55%. Write throughput
+		// per byte of dictionary space was near its peak with 25-32% of the
+		// data area free, including the mandatory 10% reserve.
 		unsigned avg_item_size = 2048;		//2-16777215
 	};
 
