@@ -144,7 +144,7 @@ static int BenchFetch() {
 	}
 	ns /= n*(uint64_t)loop*(uint64_t)batch;
 
-	std::cout << "read: " << (qps/1000000U) << " mqps with " << n << " threads" << std::endl;
+	std::cout << "read: " << (qps/1000000.0) << " mqps with " << n << " threads" << std::endl;
 	std::cout << "read: " << ns << " ns/op" << std::endl;
 	if (!FLAGS_disable_write) {
 		std::cout << "write: " << (write_ops*1000.0/write_ns) << " mqps" << std::endl;

@@ -64,7 +64,7 @@ static int BenchFetch() {
 	std::thread writer([ &dict, &quit, &write_ops, &write_ns](){
 		XorShift128Plus rnd;
 		uint64_t key = 0;
-		uint8_t val[UINT8_MAX];
+		uint8_t val[UINT8_MAX+1];
 		uint8_t len = 0;
 		auto arr = (uint64_t*)val;
 		for (unsigned i = 0; i < (UINT8_MAX+1)/8; i++) {
