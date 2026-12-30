@@ -63,7 +63,7 @@ static constexpr unsigned ADDR_BITWIDTH = 39U;		//4TB
 static constexpr uint64_t MAX_ADDR = (1ULL << ADDR_BITWIDTH) - 1U;
 static constexpr uint64_t RESERVED_ADDR = (1ULL << ADDR_BITWIDTH) - 2U;
 
-static inline uint32_t CutTag(uint64_t code) {
+static FORCE_INLINE uint32_t CutTag(uint64_t code) {
 	return code >> 56U;
 }
 
@@ -125,7 +125,8 @@ static constexpr size_t MAX_ENTRY = 1ULL << 34U;
 static constexpr size_t DATA_RESERVE_FACTOR = 10;   // 1/DATA_RESERVE_FACTOR data is reserved clean
 static constexpr size_t ENTRY_RESERVE_FACTOR = 8;   // 1/ENTRY_RESERVE_FACTOR entries are reserved clean
 static constexpr size_t TotalEntry(size_t item_limit) { return item_limit*3/2; }
-static constexpr size_t ItemLimit(size_t entry) { return entry*2/3; }
+// Invert TotalEntry even when the configured item limit is odd.
+static constexpr size_t ItemLimit(size_t entry) { return (entry*2+1)/3; }
 static_assert(ENTRY_RESERVE_FACTOR > 3);
 static_assert(MAX_ENTRY < DATA_BLOCK_LIMIT / 2);
 static_assert(MIN_ENTRY > ENTRY_RESERVE_FACTOR);
@@ -210,7 +211,11 @@ static FORCE_INLINE RecordMark MarkForEmpty(size_t bcnt) {
 	return mark;
 }
 
-#define BLK(idx) (m_data+(idx)*DATA_BLOCK_SIZE)
+static FORCE_INLINE uint8_t* BlockAt(uint8_t* data, size_t index) noexcept {
+	return data + index*DATA_BLOCK_SIZE;
+}
+
+#define BLK(idx) BlockAt(m_data, (idx))
 
 template <typename Func>
 static FORCE_INLINE void SearchInTable(const Func& func, Entry* table, uint64_t total_entry, size_t pos, uint32_t tag) {
@@ -454,22 +459,23 @@ size_t Estuary::item_limit() const {
 	return ItemLimit(m_const.total_entry.value());
 }
 
-bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
-	auto new_block = RecordBlocks(key.len, val.len);
-	if (m_meta->free_block < new_block + TOTAL_RESERVED_BLOCK
-		|| TotalEntry(m_meta->item) > m_const.total_entry.value()) {
-		return false;
-	}
-	ConsistencyAssert(m_meta->block_cursor < m_const.total_block
-		&& m_meta->free_block <= m_const.total_block
-		&& m_meta->clean_entry <= m_const.total_entry.value());
+struct HIDDEN Estuary::UpdateContext {
+	const Estuary& dict;
+	uint64_t code;
+	Slice key;
+	Entry origin_entry = CLEAN_ENTRY;  // Detect ABA after movement.
+	size_t neo = 0;
 
-	if (UNLIKELY(m_meta->clean_entry <= m_const.total_entry.value() / ENTRY_RESERVE_FACTOR)) {
+	FORCE_INLINE uint8_t* blk(size_t idx) const noexcept {
+		return BlockAt(dict.m_data, idx);
+	}
+
+	void sweep() const {
 		//x times random input brings 1-1/e^x coverage，x = ln(ENTRY_RESERVE_FACTOR)
 		//this procedure is slow, but rarely happen
 
-		auto table = (Entry*)m_table;
-		auto& total_entry = m_const.total_entry;
+		auto table = (Entry*)dict.m_table;
+		auto& total_entry = dict.m_const.total_entry;
 		auto upstairs = [table, &total_entry, this](bool end)->bool {
 			bool moved = false;
 			for (size_t i = 0; i < total_entry.value(); i++) {
@@ -485,8 +491,8 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 						pos = i - curr->off;
 					}
 				} else {
-					auto block = BLK(curr->blk);
-					const auto code = Hash(RcKey(block), Rc(block).klen, m_const.seed);
+					auto block = blk(curr->blk);
+					const auto code = Hash(RcKey(block), Rc(block).klen, dict.m_const.seed);
 					ConsistencyAssert(curr->tag == CutTag(code));
 					pos = code % total_entry;
 				}
@@ -521,7 +527,7 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 		};
 
 		//entry can be moved twice at most
-		StoreRelaxed(m_lock->sweeping, true);
+		StoreRelaxed(dict.m_lock->sweeping, true);
 		MemoryBarrier();
 		if (upstairs(false)) {
 			upstairs(true);
@@ -545,25 +551,20 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 
 		//keep sweeping status longer
 		sched_yield();
-		StoreRelease(m_lock->sweeping, false);
+		StoreRelease(dict.m_lock->sweeping, false);
 
-		ConsistencyAssert(item == m_meta->item);
-		m_meta->clean_entry = total_entry.value() - item - dirty;
+		ConsistencyAssert(item == dict.m_meta->item);
+		dict.m_meta->clean_entry = total_entry.value() - item - dirty;
 	}
 
-	auto& cur = m_meta->block_cursor;
-	ConsistencyAssert(Rc(BLK(cur)).klen == 0 && cur+Rc(BLK(cur)).bcnt <= m_const.total_block);
-
-	auto origin_entry = CLEAN_ENTRY;
-	//update after movement may cause ABA problem, detect and fix it
-
-	auto move_record = [this, &cur, code, key, &origin_entry](size_t vic) {
-		assert(Rc(BLK(vic)).klen != 0);
-		const auto bcnt = RecordBlocks(BLK(vic));
-		memcpy(BLK(cur)+sizeof(RecordMark), BLK(vic)+sizeof(RecordMark), bcnt*DATA_BLOCK_SIZE-sizeof(RecordMark));
-		const auto bcode = Hash(RcKey(BLK(vic)), Rc(BLK(vic)).klen, m_const.seed);
+	void move_record(size_t vic) {
+		auto& cur = dict.m_meta->block_cursor;
+		assert(Rc(blk(vic)).klen != 0);
+		const auto bcnt = RecordBlocks(blk(vic));
+		memcpy(blk(cur)+sizeof(RecordMark), blk(vic)+sizeof(RecordMark), bcnt*DATA_BLOCK_SIZE-sizeof(RecordMark));
+		const auto bcode = Hash(RcKey(blk(vic)), Rc(blk(vic)).klen, dict.m_const.seed);
 		Entry* pent = nullptr;
-		if (UNLIKELY(bcode == code && KeyMatch(key, BLK(vic)))) {
+		if (UNLIKELY(bcode == code && KeyMatch(key, blk(vic)))) {
 			pent = &origin_entry;
 			ConsistencyAssert(IsClean(origin_entry));
 		}
@@ -576,80 +577,118 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 				if (UNLIKELY(pent != nullptr)) {
 					*pent = e;
 				}
-				m_meta->free_block -= bcnt;
+				dict.m_meta->free_block -= bcnt;
 				auto next = cur + bcnt;
-				if (LIKELY(next != m_const.total_block)) {
-					ConsistencyAssert(next < m_const.total_block);
-					Rc(BLK(next)) = MarkForEmpty(Rc(BLK(cur)).bcnt-bcnt);
+				if (LIKELY(next != dict.m_const.total_block)) {
+					ConsistencyAssert(next < dict.m_const.total_block);
+					Rc(blk(next)) = MarkForEmpty(Rc(blk(cur)).bcnt-bcnt);
 				}
-				Rc(BLK(cur)) = Rc(BLK(vic));
+				Rc(blk(cur)) = Rc(blk(vic));
 				e.blk = cur;
 				StoreRelease(ent, e);
-				Rc(BLK(vic)) = MarkForEmpty(bcnt);
+				Rc(blk(vic)) = MarkForEmpty(bcnt);
 				cur = next;
-				m_meta->free_block += bcnt;
+				dict.m_meta->free_block += bcnt;
 				done = true;
 				return true;
 			}
 			return false;
-		}, bcode, (Entry*)m_table, m_const.total_entry);
+		}, bcode, (Entry*)dict.m_table, dict.m_const.total_entry);
 		if (UNLIKELY(!done)) {
-			Rc(BLK(vic)) = MarkForEmpty(bcnt);
-			m_meta->free_block += bcnt;
-			ConsistencyAssert(m_meta->free_block <= m_const.total_block);
-		}
-	};
-
-	//defragmentation
-	ConsistencyAssert(Rc(BLK(cur)).bcnt >= m_const.reserved_block);
-	bool overflow = false;
-	while (Rc(BLK(cur)).bcnt < new_block + m_const.reserved_block) {
-		auto nxt = cur + Rc(BLK(cur)).bcnt;
-		if (UNLIKELY(nxt == m_const.total_block)) {
-			ConsistencyAssert(!overflow && m_meta->free_block >= Rc(BLK(cur)).bcnt);
-			overflow = true; //no more than once
-			size_t vic = 0;
-			while (vic < cur) {	//some blocks may be moved more than once
-				if (Rc(BLK(vic)).klen == 0) {
-					vic += Rc(BLK(vic)).bcnt;
-				} else if (vic < new_block + m_const.reserved_block) {
-					const auto bcnt = RecordBlocks(BLK(vic));
-					if (Rc(BLK(cur)).bcnt < bcnt) {
-						break;
-					}
-					move_record(vic);
-					vic += bcnt;
-					if (UNLIKELY(cur == m_const.total_block)) {
-						break;
-					}
-				} else {
-					break;
-				}
-			}
-			ConsistencyAssert(vic <= cur);
-			Rc(m_data) = MarkForEmpty(vic);
-			cur = 0;
-		} else {
-			size_t bcnt;
-			if (Rc(BLK(nxt)).klen == 0) {
-				ConsistencyAssert(nxt+Rc(BLK(nxt)).bcnt <= m_const.total_block);
-				bcnt = Rc(BLK(nxt)).bcnt;
-			} else { //reserved_block must be enough
-				bcnt = RecordBlocks(BLK(nxt));
-				ConsistencyAssert(bcnt <= Rc(BLK(cur)).bcnt);
-				move_record(nxt);
-			}
-			Rc(BLK(cur)).bcnt += bcnt;
+			Rc(blk(vic)) = MarkForEmpty(bcnt);
+			dict.m_meta->free_block += bcnt;
+			ConsistencyAssert(dict.m_meta->free_block <= dict.m_const.total_block);
 		}
 	}
 
-	m_meta->free_block -= new_block;
-	const auto next = cur + new_block;
-	Rc(BLK(next)) = MarkForEmpty(Rc(BLK(cur)).bcnt-new_block);
-	Rc(BLK(cur)).bcnt = new_block;
-	const auto neo = cur;
-	cur = next;
-	auto tip = FillRecord(BLK(neo), key, val);
+	void make_room(size_t needed) {
+		auto& cur = dict.m_meta->block_cursor;
+		bool overflow = false;
+		while (Rc(blk(cur)).bcnt < needed) {
+			auto nxt = cur + Rc(blk(cur)).bcnt;
+			if (UNLIKELY(nxt == dict.m_const.total_block)) {
+				ConsistencyAssert(!overflow && dict.m_meta->free_block >= Rc(blk(cur)).bcnt);
+				overflow = true; //no more than once
+				size_t vic = 0;
+				while (vic < cur) {	//some blocks may be moved more than once
+					if (Rc(blk(vic)).klen == 0) {
+						vic += Rc(blk(vic)).bcnt;
+					} else if (vic < needed) {
+						const auto bcnt = RecordBlocks(blk(vic));
+						if (Rc(blk(cur)).bcnt < bcnt) {
+							break;
+						}
+						move_record(vic);
+						vic += bcnt;
+						if (UNLIKELY(cur == dict.m_const.total_block)) {
+							break;
+						}
+					} else {
+						break;
+					}
+				}
+				ConsistencyAssert(vic <= cur);
+				Rc(blk(0)) = MarkForEmpty(vic);
+				cur = 0;
+			} else {
+				size_t bcnt;
+				if (Rc(blk(nxt)).klen == 0) {
+					ConsistencyAssert(nxt+Rc(blk(nxt)).bcnt <= dict.m_const.total_block);
+					bcnt = Rc(blk(nxt)).bcnt;
+				} else { //reserved_block must be enough
+					bcnt = RecordBlocks(blk(nxt));
+					ConsistencyAssert(bcnt <= Rc(blk(cur)).bcnt);
+					move_record(nxt);
+				}
+				Rc(blk(cur)).bcnt += bcnt;
+			}
+		}
+	}
+
+	void allocate(size_t new_block) {
+		auto& cur = dict.m_meta->block_cursor;
+		ConsistencyAssert(Rc(blk(cur)).klen == 0 && cur+Rc(blk(cur)).bcnt <= dict.m_const.total_block);
+		ConsistencyAssert(Rc(blk(cur)).bcnt >= dict.m_const.reserved_block);
+		const auto needed = new_block + dict.m_const.reserved_block;
+		if (Rc(blk(cur)).bcnt < needed) {
+			make_room(needed);
+		}
+		dict.m_meta->free_block -= new_block;
+		const auto next = cur + new_block;
+		Rc(blk(next)) = MarkForEmpty(Rc(blk(cur)).bcnt-new_block);
+		Rc(blk(cur)).bcnt = new_block;
+		neo = cur;
+		cur = next;
+	}
+
+	// Reclaim only the new record. Moves made before allocation stay committed.
+	void rollback() const {
+		auto meta = dict.m_meta;
+		auto& cur = meta->block_cursor;
+		const auto count = cur - neo;
+		Rc(blk(neo)) = MarkForEmpty(count + Rc(blk(cur)).bcnt);
+		cur = neo;
+		meta->free_block += count;
+	}
+};
+
+bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
+	auto new_block = RecordBlocks(key.len, val.len);
+	if (m_meta->free_block < new_block + TOTAL_RESERVED_BLOCK
+		|| TotalEntry(m_meta->item) > m_const.total_entry.value()) {
+		return false;
+	}
+	ConsistencyAssert(m_meta->block_cursor < m_const.total_block
+		&& m_meta->free_block <= m_const.total_block
+		&& m_meta->clean_entry <= m_const.total_entry.value());
+
+	UpdateContext ctx{*this, code, key};
+	if (UNLIKELY(m_meta->clean_entry <= m_const.total_entry.value() / ENTRY_RESERVE_FACTOR)) {
+		ctx.sweep();
+	}
+
+	ctx.allocate(new_block);
+	auto tip = FillRecord(BLK(ctx.neo), key, val);
 
 	// FIXED: use first deleted entry without looking forward may cause leak
 	// now just remember it then look forward for the target
@@ -658,33 +697,30 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 		Entry value;
 	} bookmark;
 	bool done = false;
-	SearchInTable([this, &cur, neo, tip, key, val, &bookmark, &done, origin_entry](Entry& ent, uint32_t tag, size_t off)->bool{
+	SearchInTable([this, &ctx, tip, key, val, &bookmark, &done](Entry& ent, uint32_t tag, size_t off)->bool{
 		const auto e = ent;
 		if (IsEmpty(e)) {
 			if (bookmark.entry == nullptr) {
-				bookmark = {&ent, Entry(neo, tip, tag, off)};
+				bookmark = {&ent, Entry(ctx.neo, tip, tag, off)};
 			}
 			return IsClean(e);
 		} else if (e.tag == tag) {
 			auto block = BLK(e.blk);
 			ConsistencyAssert(Rc(block).klen != 0 && Rc(block).vlen <= max_val_len());
 			if (LIKELY(KeyMatch(key, block))) {
-				const auto bcnt = RecordBlocks(block);
-				if (UNLIKELY(ValMatch(val, block))) {	//rollback
-					Rc(BLK(neo)) = MarkForEmpty(bcnt);
-					const auto tail = Rc(BLK(cur)).bcnt;
-					cur = neo;
-					Rc(BLK(neo)) = MarkForEmpty(bcnt+tail);
+				if (UNLIKELY(ValMatch(val, block))) {
+					ctx.rollback();
 				} else {
-					Entry entry(neo, tip, tag, off);
-					if (UNLIKELY(entry == origin_entry)) {		//ABA after movement
+					const auto bcnt = RecordBlocks(block);
+					Entry entry(ctx.neo, tip, tag, off);
+					if (UNLIKELY(entry == ctx.origin_entry)) {		//ABA after movement
 						entry.tip ^= 1;
 					}
 					StoreRelease(ent, entry);
 					Rc(block) = MarkForEmpty(bcnt);
+					m_meta->free_block += bcnt;
+					ConsistencyAssert(m_meta->free_block <= m_const.total_block);
 				}
-				m_meta->free_block += bcnt;
-				ConsistencyAssert(m_meta->free_block <= m_const.total_block);
 				done = true;
 				return true;
 			}
@@ -692,7 +728,10 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 		return false;
 	}, code, (Entry*)m_table, m_const.total_entry);
 
-	if (!done && bookmark.entry != nullptr) {
+	if (done) {
+		return true;
+	}
+	if (bookmark.entry != nullptr && m_meta->item < ItemLimit(m_const.total_entry.value())) {
 		if (IsClean(*bookmark.entry)) {
 			m_meta->clean_entry--;
 		}
@@ -700,8 +739,12 @@ bool Estuary::_update(uint64_t code, Slice key, Slice val) const {
 		AddRelaxed(m_meta->item, size_t{1});
 		return true;
 	}
-	return done;
+	ctx.rollback();
+	return false;
 }
+
+#undef TOTAL_RESERVED_BLOCK
+#undef BLK
 
 static bool InitLock(Estuary::Lock* lock, bool shared=true) {
 	const int pshared = shared? PTHREAD_PROCESS_SHARED : PTHREAD_PROCESS_PRIVATE;
@@ -756,11 +799,15 @@ Estuary Estuary::Load(size_t size, const std::function<bool(uint8_t*)>& load) {
 	return out;
 }
 
+namespace {
+
 struct Offsets {
 	size_t lock = 0;
 	size_t table = 0;
 	size_t data = 0;
 };
+
+} // namespace
 
 static bool GetOffsets(const MemMap& res, Offsets& offsets, bool strict=false) {
 	if (!res || res.size() < sizeof(Header)) {
@@ -866,8 +913,8 @@ static int DoCreate(const std::string& path, const Estuary::Config& config,
 	auto table = (uint64_t*)(res.addr()+table_off);
 	auto data = res.addr() + data_off;
 
-	auto blk = [data](size_t idx)->uint8_t* {
-		return data + idx*DATA_BLOCK_SIZE;
+	auto blk = [data](size_t idx) {
+		return BlockAt(data, idx);
 	};
 
 	*meta = header;
@@ -1005,8 +1052,8 @@ bool Estuary::Extend(const std::string& path, unsigned percent, Config* result) 
 
 	meta = (Header*)res.addr();
 	auto data = res.addr() + offsets.data;
-	auto blk = [data](size_t idx)->uint8_t* {
-		return data + idx*DATA_BLOCK_SIZE;
+	auto blk = [data](size_t idx) {
+		return BlockAt(data, idx);
 	};
 	Rc(blk(meta->total_block)) = MarkForEmpty(extend_block);
 

@@ -67,6 +67,42 @@ TEST(Estuary, SmallRecordConfig) {
 	ASSERT_FALSE(!estuary::Estuary::Load(filename));
 }
 
+TEST(Estuary, UpdateAtItemLimit) {
+	const std::string filename = "item-limit.es";
+	for (size_t limit : {200U, 201U}) {
+		auto config = CONFIG;
+		config.item_limit = limit;
+		ASSERT_TRUE(estuary::Estuary::Create(filename, config));
+		auto dict = estuary::Estuary::Load(filename);
+		ASSERT_EQ(dict.item_limit(), limit);
+
+		uint64_t id = 0;
+		const estuary::Slice key{reinterpret_cast<const uint8_t*>(&id), sizeof(id)};
+		const uint8_t data[] = "updated value";
+		for (; id < limit; ++id) {
+			ASSERT_TRUE(dict.update(key, {data, 1}));
+		}
+		const auto free_before = dict.data_free();
+		for (unsigned i = 0; i < 3; ++i) {
+			ASSERT_FALSE(dict.update(key, {data, sizeof(data)}));
+			ASSERT_EQ(dict.item(), limit);
+			ASSERT_EQ(dict.data_free(), free_before);
+		}
+		std::string out;
+		ASSERT_FALSE(dict.fetch(key, out));
+
+		id = 0;
+		ASSERT_TRUE(dict.update(dict.touch(key), key, {data, sizeof(data)-1}));
+		ASSERT_TRUE(dict.fetch(key, out));
+		ASSERT_EQ(out, "updated value");
+		ASSERT_EQ(dict.item(), limit);
+		ASSERT_TRUE(dict.erase(key));
+		id = limit;
+		ASSERT_TRUE(dict.update(key, {data, 1}));
+		ASSERT_EQ(dict.item(), limit);
+	}
+}
+
 TEST(Estuary, Update) {
 	estuary::Logger::Bind(nullptr);
 	const std::string filename = "update.es";

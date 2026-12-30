@@ -132,6 +132,8 @@ private:
 	bool _update(uint64_t code, Slice key, Slice val) const;
 
 	void _init(MemMap&& res, bool monopoly, const char* path);
+
+	struct UpdateContext;
 };
 
 } //estuary

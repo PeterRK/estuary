@@ -382,6 +382,8 @@ LuckyEstuary LuckyEstuary::Load(size_t size, const std::function<bool(uint8_t*)>
 	return out;
 }
 
+namespace {
+
 struct Offsets {
 	size_t lock = 0;
 	size_t stamps = 0;
@@ -389,6 +391,8 @@ struct Offsets {
 	size_t table = 0;
 	size_t data = 0;
 };
+
+} // namespace
 
 static bool GetOffsets(const MemMap& res, Offsets& offsets, bool strict=false) {
 	if (!res || res.size() < sizeof(Header)) {

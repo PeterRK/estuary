@@ -200,7 +200,7 @@ const (
 )
 
 func calcTotalEntry(item uint64) uint64 { return item * 3 / 2 }
-func calcItemLimit(entry uint64) uint64 { return entry * 2 / 3 }
+func calcItemLimit(entry uint64) uint64 { return (entry*2 + 1) / 3 }
 
 func isEmpty(entry uint64) bool {
 	return getBlk(entry) >= ReservedAddr
@@ -430,6 +430,12 @@ func (es *Estuary) update(key, val []byte) bool {
 	*es.sMark(cur) = markFormEmpty(getBcnt(*es.sMark(off)) - newBcnt)
 	tip := fiilRecord(key, val, es.data[off:])
 
+	rollback := func() {
+		*es.sMark(off) = markFormEmpty(getBcnt(*es.sMark(cur)) + newBcnt)
+		es.meta.blockCursor = neo
+		es.meta.freeBlock += newBcnt
+	}
+
 	pos := code % uint64(len(es.table))
 	tag := cutTag(code)
 
@@ -452,19 +458,18 @@ func (es *Estuary) update(key, val []byte) bool {
 			mark := *es.rMark(xff)
 			rKey, rVal := extractRecord(mark, es.data[xff:])
 			if bytes.Equal(key, rKey) {
-				bcnt := calcBlockFromMark(mark)
-				if bytes.Equal(val, rVal) { //rollback
-					es.meta.blockCursor = neo
-					*es.sMark(off) = markFormEmpty(getBcnt(*es.sMark(cur)) + bcnt)
+				if bytes.Equal(val, rVal) {
+					rollback()
 				} else {
+					bcnt := calcBlockFromMark(mark)
 					et := newEntry(neo, tip, tag, uint64(i))
 					if et == origin {
 						et = setTip(et, tip^1)
 					}
 					atomic.StoreUint64(&es.table[pos], et)
 					*es.sMark(xff) = markFormEmpty(bcnt)
+					es.meta.freeBlock += bcnt
 				}
-				es.meta.freeBlock += bcnt
 				return true
 			}
 		}
@@ -473,7 +478,7 @@ func (es *Estuary) update(key, val []byte) bool {
 			pos = 0
 		}
 	}
-	if bookmark.entry != nil {
+	if bookmark.entry != nil && es.meta.item < es.ItemLimit() {
 		if isClean(*bookmark.entry) {
 			es.meta.cleanEntry--
 		}
@@ -481,6 +486,7 @@ func (es *Estuary) update(key, val []byte) bool {
 		atomic.AddUint64(&es.meta.item, 1)
 		return true
 	}
+	rollback()
 	return false
 }
 

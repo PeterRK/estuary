@@ -140,6 +140,27 @@ func TestFetchTo(t *testing.T) {
 	assert(t, got == nil)
 }
 
+func TestUpdateAtItemLimit(t *testing.T) {
+	cfg := *tCfg
+	cfg.ItemLimit = 201
+	filename := t.TempDir() + "/limit.es"
+	src := &fixedSource{total: int(cfg.ItemLimit), keyLen: 8, valLen: 1}
+	assert(t, Create(filename, &cfg, src) == nil)
+	dict, err := LoadFile(filename)
+	assert(t, err == nil && dict.Valid())
+	defer dict.Release()
+	assert(t, dict.ItemLimit() == cfg.ItemLimit)
+
+	free := dict.DataFree()
+	assert(t, !dict.Update([]byte("new"), []byte("value")))
+	assert(t, dict.DataFree() == free)
+	src.Reset()
+	key, _ := src.Get()
+	assert(t, dict.Update(key, []byte("updated")))
+	got, ok := dict.Fetch(key)
+	assert(t, ok && string(got) == "updated" && dict.Item() == cfg.ItemLimit)
+}
+
 func TestUpdate(t *testing.T) {
 	const filename = "update.es"
 
