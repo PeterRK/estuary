@@ -106,60 +106,51 @@ unsigned LuckyEstuary::_batch_fetch(unsigned batch, const uint8_t* __restrict__ 
 	constexpr unsigned WINDOW_SIZE = 32;
 	struct State {
 		unsigned idx;
-		uint32_t ent;
 		Node* node;
 	} states[WINDOW_SIZE];
+	uint32_t entries[WINDOW_SIZE];
 
 	unsigned hit = 0;
-	auto window = std::min(batch, WINDOW_SIZE);
-
-	auto init_pipeline = [this, keys](State& state, unsigned idx) {
-		state.idx = idx;
-		state.node = nullptr;
-		auto key = keys + idx * m_const.key_len;
-		state.ent = Hash(key, m_const.key_len, m_const.seed) % m_const.total_entry;
-		PrefetchForNext(&m_table[state.ent]);
-	};
-
 	unsigned idx = 0;
-	for (; idx < window; idx++) {
-		init_pipeline(states[idx], idx);
-	}
-	while (window > 0) {
-		for (unsigned i = 0; i < window; ) {
-			auto& cur = states[i];
-			auto key = keys + cur.idx * m_const.key_len;
-			auto out = data + cur.idx * m_const.val_len;
-			uint32_t next = Node::END;
-			if (cur.node == nullptr) {
-				next = LoadAcquire(m_table[cur.ent]);
-			} else {
-				if (Equal(key, cur.node->line, m_const.key_len)) {
-					memcpy(out, cur.node->line+m_const.key_len, m_const.val_len);
-					hit++;
-					goto reload;
-				} else {
-					next = LoadAcquire(cur.node->next);
-				}
-			}
+	unsigned active = 0;
+	while (idx < batch || active != 0) {
+		// Share the window between pending buckets and active nodes.
+		const auto pending = std::min(batch-idx, WINDOW_SIZE-active);
+		for (unsigned i = 0; i < pending; i++) {
+			auto key = keys + (idx+i) * m_const.key_len;
+			entries[i] = Hash(key, m_const.key_len, m_const.seed) % m_const.total_entry;
+			PrefetchForNext(&m_table[entries[i]]);
+		}
+
+		unsigned count = 0;
+		auto enqueue = [&](unsigned pos, uint32_t next) {
 			if (next != Node::END) {
-				cur.node = NODE(next);
-				PrefetchForNext(cur.node);
-				i++;
-				continue;
+				auto node = NODE(next);
+				PrefetchForNext(node);
+				states[count++] = {pos, node};
 			} else if (dft_val != nullptr) {
-				memcpy(out, dft_val, m_const.val_len);
+				memcpy(data + pos * m_const.val_len, dft_val, m_const.val_len);
 			} else if (miss != nullptr) {
-				*miss++ = cur.idx;
+				*miss++ = pos;
 			}
-		reload:
-			if (idx < batch) {
-				init_pipeline(cur, idx++);
-				i++;
+		};
+
+		// Compact unfinished chains in place before appending new ones.
+		for (unsigned i = 0; i < active; i++) {
+			const auto cur = states[i];
+			auto key = keys + cur.idx * m_const.key_len;
+			if (Equal(key, cur.node->line, m_const.key_len)) {
+				memcpy(data + cur.idx * m_const.val_len, cur.node->line+m_const.key_len, m_const.val_len);
+				hit++;
 			} else {
-				cur = states[--window];
+				enqueue(cur.idx, LoadAcquire(cur.node->next));
 			}
 		}
+		for (unsigned i = 0; i < pending; i++) {
+			enqueue(idx+i, LoadAcquire(m_table[entries[i]]));
+		}
+		idx += pending;
+		active = count;
 	}
 	return hit;
 }

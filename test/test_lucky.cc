@@ -16,6 +16,7 @@
 // along with the This Library; if not, see <https://www.gnu.org/licenses/>.
 //==============================================================================
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <memory>
@@ -52,6 +53,16 @@ TEST(LuckyEstuary, BuildAndRead) {
 		keys[2*i+1] = i+PIECE;
 	}
 	auto out = std::make_unique<uint8_t[]>(keys.size()*config.val_len);
+
+	for (unsigned batch : {1U, 31U, 32U, 33U, 65U}) {
+		std::vector<unsigned> miss(batch);
+		const auto hit = dict.batch_try_fetch(batch, (const uint8_t*)keys.data(), out.get(), miss.data());
+		ASSERT_EQ(hit, (batch+1)/2);
+		std::sort(miss.begin(), miss.begin()+(batch-hit));
+		for (unsigned i = 0; i < batch-hit; i++) {
+			ASSERT_EQ(miss[i], 2*i+1);
+		}
+	}
 
 	auto dft_val = std::make_unique<uint8_t[]>(EmbeddingGenerator::VALUE_SIZE);
 	memset(dft_val.get(), 0x33, EmbeddingGenerator::VALUE_SIZE);
